@@ -1,0 +1,104 @@
+name: Build APK
+
+# Guardar este archivo en: .github/workflows/build.yml
+#
+# Estructura esperada del repositorio:
+#   gradlew, settings.gradle, app/...   <- el proyecto Android COMPLETO
+#   udps_lite.zip (o udps.zip)          <- el zip se sube tal cual, sin descomprimir
+#
+# El workflow descomprime el zip en el runner, copia el código a
+# app/src/main/java/ y los .so a app/src/main/jniLibs/, y compila.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Tipo de build"
+        type: choice
+        options: [ debug, release ]
+        default: debug
+
+env:
+  MODULE: app                                   # nombre del módulo Android
+  JAVA_PKG_PATH: com/doriaxvpn/unlimited/tunnel/tunnel   # paquete de las clases del zip
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Descomprimir y mezclar el zip en el proyecto
+        run: |
+          set -e
+          ZIP=$(ls udps*.zip 2>/dev/null | head -n1 || true)
+          if [ -z "$ZIP" ]; then
+            echo "::error::No encontré ningún udps*.zip en la raíz del repo"
+            exit 1
+          fi
+          echo "Usando $ZIP"
+
+          rm -rf /tmp/udps_extract && mkdir -p /tmp/udps_extract
+          unzip -q "$ZIP" -d /tmp/udps_extract
+
+          # La carpeta raíz del zip puede llamarse udps o udps_lite
+          SRC=$(find /tmp/udps_extract -mindepth 1 -maxdepth 1 -type d | head -n1)
+
+          if [ ! -f gradlew ]; then
+            echo "::error::No hay gradlew en la raíz. El zip solo trae el módulo del túnel UDP (faltan Settings, SkStatus, Tun2Socks, R, etc.). Sube también el proyecto Android completo."
+            exit 1
+          fi
+
+          # Código fuente (.java / .kt), conservando la subcarpeta udpcris
+          JAVA_DST="$MODULE/src/main/java/$JAVA_PKG_PATH"
+          mkdir -p "$JAVA_DST"
+          (cd "$SRC" && find . -type f \( -name '*.java' -o -name '*.kt' \) -print0) | \
+            while IFS= read -r -d '' f; do
+              mkdir -p "$JAVA_DST/$(dirname "$f")"
+              cp "$SRC/$f" "$JAVA_DST/$f"
+            done
+
+          # Binarios nativos por ABI
+          if [ -d "$SRC/binarios" ]; then
+            for abi_dir in "$SRC"/binarios/*/; do
+              abi=$(basename "$abi_dir")
+              mkdir -p "$MODULE/src/main/jniLibs/$abi"
+              cp "$abi_dir"*.so "$MODULE/src/main/jniLibs/$abi/" 2>/dev/null || true
+            done
+          fi
+
+          echo "--- jniLibs ---"
+          find "$MODULE/src/main/jniLibs" -type f -exec ls -lh {} \;
+
+      - name: Dar permisos a gradlew
+        run: chmod +x gradlew
+
+      - name: Compilar APK
+        run: |
+          TYPE="${{ github.event.inputs.build_type || 'debug' }}"
+          if [ "$TYPE" = "release" ]; then
+            ./gradlew assembleRelease --no-daemon --stacktrace
+          else
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Subir APK como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: ${{ env.MODULE }}/build/outputs/apk/**/*.apk
+          if-no-files-found: error
